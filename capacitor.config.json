@@ -1,0 +1,2 @@
+{ "appId": "app.lovable.smartbms", "appName": "Smart BMS", "webDir": "www",
+  "server": { "url": "https://cellwise-battery-companion.lovable.app", "cleartext": false } }
