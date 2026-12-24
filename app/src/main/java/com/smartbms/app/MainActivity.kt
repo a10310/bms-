@@ -15,6 +15,7 @@ import android.widget.*
 class MainActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var list: LinearLayout
+    private val characteristicViews = mutableMapOf<String, TextView>()
     private var gatt: BluetoothGatt? = null
     private val devices = linkedMapOf<String, BluetoothDevice>()
     private val btAdapter: BluetoothAdapter? get() = (getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
@@ -29,12 +30,12 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(18, 28, 18, 16) }
-        root.addView(TextView(this).apply { text = "Smart BMS"; textSize = 26f; gravity = Gravity.CENTER; setPadding(0,0,0,12) })
-        status = TextView(this).apply { text = "מוכן לסריקת בקרי סוללה"; textSize = 16f; setPadding(0,8,0,16) }
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(18, 24, 18, 16) }
+        root.addView(TextView(this).apply { text = "Smart BMS"; textSize = 27f; gravity = Gravity.CENTER; setPadding(0,0,0,10) })
+        status = TextView(this).apply { text = "מוכן לסריקת בקרי סוללה"; textSize = 16f; setPadding(0,8,0,12) }
         root.addView(status)
         root.addView(Button(this).apply { text = "סרוק בקרי BMS בסביבה"; setOnClickListener { startScan() } })
-        root.addView(Button(this).apply { text = "התנתק"; setOnClickListener { gatt?.disconnect(); gatt?.close(); gatt = null; status.text = "נותק" } })
+        root.addView(Button(this).apply { text = "התנתק"; setOnClickListener { closeConnection() } })
         val scroll = ScrollView(this)
         list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0,12,0,0) }
         scroll.addView(list)
@@ -43,12 +44,21 @@ class MainActivity : Activity() {
         if (btAdapter == null) status.text = "המכשיר אינו תומך ב-Bluetooth"
     }
 
+    private fun closeConnection() {
+        try { gatt?.disconnect(); gatt?.close() } catch (_: SecurityException) {}
+        gatt = null
+        status.text = "נותק"
+    }
+
     private fun startScan() {
         if (!permissionsOk()) return
         if (btAdapter?.isEnabled != true) { status.text = "יש להפעיל Bluetooth בטלפון"; return }
         devices.clear(); list.removeAllViews(); status.text = "סורק למשך 15 שניות…"
         try { scanner?.startScan(scanCallback) } catch (_: SecurityException) { status.text = "אין הרשאת Bluetooth" }
-        list.postDelayed({ try { scanner?.stopScan(scanCallback) } catch (_: Exception) {}; status.text = "הסריקה הסתיימה. התקנים שנמצאו: " + devices.size }, 15000)
+        list.postDelayed({
+            try { scanner?.stopScan(scanCallback) } catch (_: Exception) {}
+            status.text = "הסריקה הסתיימה. התקנים שנמצאו: " + devices.size
+        }, 15000)
     }
 
     private val scanCallback = object : ScanCallback() {
@@ -73,8 +83,68 @@ class MainActivity : Activity() {
         try {
             status.text = "מתחבר אל " + name + "…"
             gatt?.close()
+            characteristicViews.clear()
             gatt = device.connectGatt(this, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
         } catch (_: SecurityException) { status.text = "אין הרשאת Bluetooth" }
+    }
+
+    private fun renderServices(g: BluetoothGatt) {
+        list.removeAllViews()
+        characteristicViews.clear()
+        status.text = "מחובר • נמצאו " + g.services.size + " שירותים. ניתן לקרוא מאפיינים גולמיים."
+        g.services.forEach { service ->
+            list.addView(TextView(this).apply {
+                text = "שירות\n" + service.uuid
+                textSize = 15f
+                setPadding(0,14,0,6)
+            })
+            service.characteristics.forEach { ch ->
+                val id = ch.uuid.toString()
+                val props = mutableListOf<String>()
+                if (ch.properties and BluetoothGattCharacteristic.PROPERTY_READ != 0) props.add("קריאה")
+                if (ch.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY != 0) props.add("התראות")
+                if (ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE != 0) props.add("כתיבה")
+                val valueView = TextView(this).apply {
+                    text = "UUID: $id\nמאפיינים: " + props.joinToString(", ") + "\nערך: טרם נקרא"
+                    textSize = 12f
+                    setPadding(8,4,8,4)
+                }
+                characteristicViews[id] = valueView
+                list.addView(valueView)
+                if (ch.properties and BluetoothGattCharacteristic.PROPERTY_READ != 0) {
+                    list.addView(Button(this).apply {
+                        text = "קרא ערך גולמי"
+                        setOnClickListener {
+                            try {
+                                status.text = "קורא " + id
+                                val accepted = g.readCharacteristic(ch)
+                                if (!accepted) status.text = "הבקר לא קיבל את בקשת הקריאה"
+                            } catch (_: SecurityException) { status.text = "אין הרשאת Bluetooth" }
+                        }
+                    })
+                }
+            }
+        }
+        list.addView(TextView(this).apply {
+            text = "\nנתוני מתח, זרם, טמפרטורה, אחוז סוללה ומצבי טעינה/פריקה יופיעו לאחר זיהוי ופענוח הפרוטוקול של הבקר. אין לשלוח פקודות שינוי ללא התאמה מאומתת."
+            textSize = 13f
+            setPadding(0,18,0,20)
+        })
+    }
+
+    private fun showReadResult(characteristic: BluetoothGattCharacteristic, bytes: ByteArray, resultCode: Int) {
+        val id = characteristic.uuid.toString()
+        val hex = bytes.joinToString(" ") { "%02X".format(it) }
+        val view = characteristicViews[id]
+        runOnUiThread {
+            if (resultCode == BluetoothGatt.GATT_SUCCESS) {
+                view?.text = "UUID: $id\nערך גולמי (HEX): " + if (hex.isBlank()) "(ריק)" else hex
+                status.text = "הקריאה הסתיימה. פענוח הנתון תלוי בפרוטוקול הבקר."
+            } else {
+                view?.text = "UUID: $id\nקריאה נכשלה: $resultCode"
+                status.text = "קריאת המאפיין נכשלה"
+            }
+        }
     }
 
     private val gattCallback = object : BluetoothGattCallback() {
@@ -83,25 +153,26 @@ class MainActivity : Activity() {
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
                     status.text = "מחובר. קורא שירותים…"
                     try { g.discoverServices() } catch (_: SecurityException) { status.text = "אין הרשאת Bluetooth" }
-                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) status.text = "החיבור נותק. קוד: " + statusCode
-            }
-        }
-        override fun onServicesDiscovered(g: BluetoothGatt, statusCode: Int) {
-            runOnUiThread {
-                list.removeAllViews()
-                if (statusCode != BluetoothGatt.GATT_SUCCESS) { status.text = "קריאת השירותים נכשלה: " + statusCode; return@runOnUiThread }
-                status.text = "מחובר. שירותי GATT שנמצאו: " + g.services.size + ". נדרשת התאמת פרוטוקול להצגת נתוני סוללה."
-                g.services.forEach { service ->
-                    list.addView(TextView(this@MainActivity).apply { text = "שירות: " + service.uuid; textSize = 15f; setPadding(0,12,0,4) })
-                    service.characteristics.forEach { ch ->
-                        val props = mutableListOf<String>()
-                        if (ch.properties and BluetoothGattCharacteristic.PROPERTY_READ != 0) props.add("קריאה")
-                        if (ch.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY != 0) props.add("התראות")
-                        if (ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE != 0) props.add("כתיבה")
-                        list.addView(TextView(this@MainActivity).apply { text = "  • " + ch.uuid + " [" + props.joinToString(", ") + "]"; textSize = 12f; setPadding(8,3,0,3) })
-                    }
+                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    status.text = "החיבור נותק. קוד: " + statusCode
                 }
             }
+        }
+
+        override fun onServicesDiscovered(g: BluetoothGatt, statusCode: Int) {
+            runOnUiThread {
+                if (statusCode != BluetoothGatt.GATT_SUCCESS) status.text = "קריאת השירותים נכשלה: " + statusCode
+                else renderServices(g)
+            }
+        }
+
+        @Deprecated("Deprecated by Android; retained for Android 12 and lower")
+        override fun onCharacteristicRead(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, statusCode: Int) {
+            showReadResult(characteristic, characteristic.value ?: byteArrayOf(), statusCode)
+        }
+
+        override fun onCharacteristicRead(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray, statusCode: Int) {
+            showReadResult(characteristic, value, statusCode)
         }
     }
 
